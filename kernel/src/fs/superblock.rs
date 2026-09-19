@@ -24,6 +24,15 @@ pub enum FsError {
     OutOfRange,
     Unsupported,
     CorruptImage,
+    NotDirectory,
+    NotFound,
+    NameTooLong,
+    RelativePathUnsupported,
+    MissingFinalComponent,
+    InvalidInodeNumber,
+    MisalignedDirectorySize,
+    CorruptDirectoryEntry,
+    CorruptFilesystem,
 }
 
 impl From<BufferError> for FsError {

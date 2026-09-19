@@ -216,7 +216,7 @@ impl<'cache, 'device, D: BlockDevice, const B: usize, const I: usize>
         self.cache.iget(self.inum)
     }
 
-    pub fn lock(&self) -> Result<LockedInode<'_, 'device, D, B, I>, FsError> {
+    pub fn lock(&self) -> Result<LockedInode<'_, 'cache, 'device, D, B, I>, FsError> {
         let mut inode = self.cache.entries[self.index].inode.lock();
         if !inode.valid {
             let block = self.cache.buffers.bread(inode_block(self.inum) as u64)?;
@@ -249,15 +249,36 @@ impl<D: BlockDevice, const B: usize, const I: usize> Drop for InodeRef<'_, '_, D
     }
 }
 
-pub struct LockedInode<'entry, 'device, D: BlockDevice, const B: usize, const I: usize = NINODE> {
+pub struct LockedInode<
+    'entry,
+    'cache,
+    'device,
+    D: BlockDevice,
+    const B: usize,
+    const I: usize = NINODE,
+> {
     inode: MutexGuard<'entry, Inode>,
-    cache: &'entry InodeCache<'device, D, B, I>,
+    cache: &'cache InodeCache<'device, D, B, I>,
     inum: u32,
 }
 
-impl<D: BlockDevice, const B: usize, const I: usize> LockedInode<'_, '_, D, B, I> {
+impl<'cache, 'device, D: BlockDevice, const B: usize, const I: usize>
+    LockedInode<'_, 'cache, 'device, D, B, I>
+{
     pub fn inum(&self) -> u32 {
         self.inum
+    }
+
+    /// ディレクトリ inode のロックを維持したまま、子 inode の参照を取得する。
+    /// 取得するのは参照だけであり、子 inode 自体はロックしない。
+    pub(crate) fn iget(&self, inum: u32) -> Result<InodeRef<'cache, 'device, D, B, I>, FsError> {
+        self.cache.iget(inum)
+    }
+
+    /// ディレクトリエントリの inode 番号が有効範囲内か検証する。
+    /// inode cache の参照カウントや inode 本体には変更を加えない。
+    pub(crate) fn validate_inum(&self, inum: u32) -> Result<(), FsError> {
+        self.cache.check_inum(inum)
     }
 
     /// `iupdate`: write the locked in-memory inode to its disk slot.
@@ -369,14 +390,14 @@ impl<D: BlockDevice, const B: usize, const I: usize> LockedInode<'_, '_, D, B, I
     }
 }
 
-impl<D: BlockDevice, const B: usize, const I: usize> Deref for LockedInode<'_, '_, D, B, I> {
+impl<D: BlockDevice, const B: usize, const I: usize> Deref for LockedInode<'_, '_, '_, D, B, I> {
     type Target = Inode;
     fn deref(&self) -> &Self::Target {
         &self.inode
     }
 }
 
-impl<D: BlockDevice, const B: usize, const I: usize> DerefMut for LockedInode<'_, '_, D, B, I> {
+impl<D: BlockDevice, const B: usize, const I: usize> DerefMut for LockedInode<'_, '_, '_, D, B, I> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.inode
     }
