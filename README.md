@@ -12,18 +12,14 @@ FerriOS starts where blog_os leaves off. Taking blog_os as its foundation and [x
 
 # Preparation
 
-Install nightly toolchain, rust-src, and llvm-tools-preview
+Install the pinned nightly toolchain, rust-src, and llvm-tools-preview
 
 ```bash
-$ rustup toolchain install nightly --profile minimal --component rust-src --component llvm-tools-preview --target x86_64-unknown-none
-$ rustup override set nightly
+$ rustup show active-toolchain
 ```
 
-Install llvm-tools-preview component
-
-```bash
-$ rustup component add llvm-tools-preview
-```
+The versions and components are defined in `rust-toolchain.toml` and are
+installed automatically by rustup.
 
 # Build
 ```bash

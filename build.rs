@@ -154,7 +154,6 @@ fn build_kernel_tests(
     remove_old_kernel_test_artifacts(&target_dir, profile_dir);
 
     let mut args = vec![
-        "+nightly".to_string(),
         "test".to_string(),
         "--manifest-path".to_string(),
         kernel_manifest.to_str().unwrap().to_string(),
@@ -276,7 +275,6 @@ fn main() {
     // app ELF を先にビルド
     for app in &apps {
         let mut app_args = vec![
-            "+nightly".to_string(),
             "-Zjson-target-spec".to_string(),
             "build".to_string(),
             "--manifest-path".to_string(),
@@ -340,7 +338,6 @@ fn main() {
     }
 
     let mut args = vec![
-        "+nightly".to_string(),
         "build".to_string(),
         "--manifest-path".to_string(),
         kernel_manifest.to_str().unwrap().to_string(),
