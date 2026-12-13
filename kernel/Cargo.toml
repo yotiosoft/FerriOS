@@ -44,6 +44,9 @@ version = "0.3.4"
 default-features = false
 features = ["alloc"]
 
+[build-dependencies]
+ferrios-mkfs = { path = "../tools/mkfs" }
+
 [profile.dev]
 panic = "abort"
 

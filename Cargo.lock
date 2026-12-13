@@ -177,6 +177,7 @@ dependencies = [
  "bootloader_api",
  "conquer-once",
  "crossbeam-queue",
+ "ferrios-mkfs",
  "futures-util",
  "lazy_static",
  "linked_list_allocator",

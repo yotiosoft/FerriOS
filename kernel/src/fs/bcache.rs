@@ -263,6 +263,13 @@ pub fn bread(block_no: u64) -> Result<BufferGuard<'static, RootBlockDevice>, Buf
     ROOT_CACHE.bread(block_no)
 }
 
+pub fn root_cache() -> Result<&'static BufferCache<RootBlockDevice>, BufferError> {
+    if !*ROOT_CACHE_INITIALIZED.lock() {
+        return Err(BufferError::Block(BlockError::NotInitialized));
+    }
+    Ok(&ROOT_CACHE)
+}
+
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};

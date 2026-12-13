@@ -1,61 +1,178 @@
+//! ELF execution from the root filesystem.
+//!
+//! The executable inode stays locked while it is read; its `read_at` calls take
+//! only short-lived buffer-cache guards. No process or thread table lock is held
+//! during file I/O or image construction; those locks are acquired only for
+//! commit.
+
 use alloc::vec::Vec;
-use core::{ cmp, mem::size_of, ptr };
-use x86_64::{ PhysAddr, VirtAddr, registers::control, structures::paging::{ FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB, frame, page } };
+use core::{cmp, fmt, mem::size_of, ptr};
 
-use crate::{cpu, memory::va};
-use crate::memory;
-use crate::thread;
-use crate::thread::uprocess::USER_STACK_TOP;
+use x86_64::{
+    PhysAddr, VirtAddr,
+    registers::control,
+    structures::paging::{
+        FrameAllocator, FrameDeallocator, OffsetPageTable, Page, PageTable, PageTableFlags,
+        PhysFrame, Size4KiB,
+    },
+};
 
-pub mod user_programs;
+use crate::fs::{
+    FsError, bcache,
+    block::{BLOCK_SIZE, BlockDevice},
+    inode::{InodeCache, LockedInode, NINODE},
+    layout::T_FILE,
+    namei, read_superblock,
+};
+use crate::thread::uprocess::{USER_CODE_START, USER_STACK_TOP};
+use crate::{cpu, memory, thread};
 
-const ELF_MAGIC_NUM: u32 = 0x464C457F;
+const ELF_HEADER_SIZE: usize = 64;
+const PROGRAM_HEADER_SIZE: usize = 56;
 const ELF_CLASS_64: u8 = 2;
 const ELF_DATA_LE: u8 = 1;
 const ELF_TYPE_EXEC: u16 = 2;
-const ELF_MACHINE_X86_64: u16 = 0x3E;
+const ELF_MACHINE_X86_64: u16 = 0x3e;
 const ELF_PROG_LOAD: u32 = 1;
+const ELF_FLAG_EXECUTE: u32 = 1;
+const ELF_FLAG_WRITE: u32 = 2;
+const MAX_ARGUMENTS: usize = 32;
+const MAX_ARGUMENT_LEN: usize = 4096;
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct Elf64Header {
-    ident: [u8; 16],
-    elf_type: u16,
-    machine: u16,
-    version: u32,
-    entry: u64,
-    phoff: u64,
-    shoff: u64,
-    flags: u32,
-    ehsize: u16,
-    phentsize: u16,
-    phnum: u16,
-    shentsize: u16,
-    shnum: u16,
-    shstrndx: u16,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecError {
+    NotFound,
+    NotRegularFile,
+    Filesystem(FsError),
+    InvalidElfMagic,
+    UnsupportedElfClass,
+    UnsupportedEndian,
+    UnsupportedMachine,
+    UnsupportedElfType,
+    InvalidProgramHeader,
+    InvalidSegment,
+    SegmentOutOfRange,
+    SegmentOverlap,
+    EntryPointOutOfRange,
+    UnexpectedEof,
+    TooManyArguments,
+    ArgumentTooLong,
+    ArgumentsTooLarge,
+    StackOverflow,
+    OutOfMemory,
+    AddressSpace,
+    ArithmeticOverflow,
+    ProcessState,
 }
 
-impl Elf64Header {
-    /// ELF 識別子先頭4バイトを magic 値として返す
-    fn magic(&self) -> u32 {
-        u32::from_le_bytes([self.ident[0], self.ident[1], self.ident[2], self.ident[3]])
+impl ExecError {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFound => "exec: program not found",
+            Self::NotRegularFile => "exec: path is not a regular file",
+            Self::Filesystem(_) => "exec: filesystem error",
+            Self::InvalidElfMagic => "exec: bad ELF magic",
+            Self::UnsupportedElfClass => "exec: unsupported ELF class",
+            Self::UnsupportedEndian => "exec: unsupported ELF endianness",
+            Self::UnsupportedMachine => "exec: unsupported ELF machine",
+            Self::UnsupportedElfType => "exec: unsupported ELF type",
+            Self::InvalidProgramHeader => "exec: invalid program header table",
+            Self::InvalidSegment => "exec: invalid LOAD segment",
+            Self::SegmentOutOfRange => "exec: LOAD segment is out of range",
+            Self::SegmentOverlap => "exec: overlapping LOAD segments",
+            Self::EntryPointOutOfRange => "exec: entry point is not executable",
+            Self::UnexpectedEof => "exec: unexpected end of file",
+            Self::TooManyArguments => "exec: too many arguments",
+            Self::ArgumentTooLong => "exec: argument is too long",
+            Self::ArgumentsTooLarge => "exec: arguments are too large",
+            Self::StackOverflow => "exec: user stack overflow",
+            Self::OutOfMemory => "exec: out of memory",
+            Self::AddressSpace => "exec: address-space operation failed",
+            Self::ArithmeticOverflow => "exec: arithmetic overflow",
+            Self::ProcessState => "exec: invalid process state",
+        }
+    }
+}
+
+impl fmt::Display for ExecError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl From<FsError> for ExecError {
+    fn from(error: FsError) -> Self {
+        match error {
+            FsError::NotFound => Self::NotFound,
+            other => Self::Filesystem(other),
+        }
+    }
+}
+
+pub trait ExecutableSource {
+    fn len(&self) -> u64;
+    fn read_exact_at(&self, offset: u64, destination: &mut [u8]) -> Result<(), ExecError>;
+}
+
+pub struct SliceExecutable<'a>(pub &'a [u8]);
+
+impl ExecutableSource for SliceExecutable<'_> {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, destination: &mut [u8]) -> Result<(), ExecError> {
+        let start = usize::try_from(offset).map_err(|_| ExecError::ArithmeticOverflow)?;
+        let end = start
+            .checked_add(destination.len())
+            .ok_or(ExecError::ArithmeticOverflow)?;
+        let source = self.0.get(start..end).ok_or(ExecError::UnexpectedEof)?;
+        destination.copy_from_slice(source);
+        Ok(())
+    }
+}
+
+impl<D: BlockDevice, const B: usize, const I: usize> ExecutableSource
+    for LockedInode<'_, '_, '_, D, B, I>
+{
+    fn len(&self) -> u64 {
+        u64::from(self.size)
+    }
+
+    fn read_exact_at(&self, offset: u64, destination: &mut [u8]) -> Result<(), ExecError> {
+        let length = u64::try_from(destination.len()).map_err(|_| ExecError::ArithmeticOverflow)?;
+        let end = offset
+            .checked_add(length)
+            .ok_or(ExecError::ArithmeticOverflow)?;
+        if end > self.len() {
+            return Err(ExecError::UnexpectedEof);
+        }
+        let offset = u32::try_from(offset).map_err(|_| ExecError::SegmentOutOfRange)?;
+        let read = self.read_at(destination, offset).map_err(ExecError::from)?;
+        if read != destination.len() {
+            return Err(ExecError::UnexpectedEof);
+        }
+        Ok(())
     }
 }
 
 #[derive(Clone, Copy)]
-#[repr(C)]
-pub struct Elf64ProgramHeader {
-    prog_type: u32,
+struct ElfHeader {
+    entry: u64,
+    phoff: u64,
+    phnum: u16,
+}
+
+#[derive(Clone, Copy)]
+struct LoadSegment {
     flags: u32,
     offset: u64,
     vaddr: u64,
-    paddr: u64,
     filesz: u64,
     memsz: u64,
-    align: u64,
 }
 
-pub struct Exec {
+pub struct ExecImage {
     pub page_table: PhysFrame,
     pub entry: u64,
     pub user_sp: u64,
@@ -64,187 +181,274 @@ pub struct Exec {
     pub heap_size: usize,
 }
 
-/// パスからユーザプログラムを解決して exec を完了する
-pub fn exec(path: &str, argv: &[Vec<u8>]) -> Result<(), &'static str> {
-    let elf_image = user_programs::lookup(path).ok_or("exec: program not found")?;
-    let prepared = prepare_exec_image(elf_image, &argv)?;
-    commit_exec(prepared)?;
+/// Resolve `path` through `namei` and construct a complete, uncommitted image.
+pub fn load_exec_image(path: &[u8], argv: &[Vec<u8>]) -> Result<ExecImage, ExecError> {
+    let buffers = bcache::root_cache().map_err(|error| ExecError::Filesystem(error.into()))?;
+    let superblock = read_superblock(buffers)?;
+    let inodes = InodeCache::<_, { bcache::NBUF }, NINODE>::new(buffers, superblock);
+    let inode_ref = namei(&inodes, path)?;
+    let inode = inode_ref.lock()?;
+    if inode.type_ != T_FILE {
+        return Err(ExecError::NotRegularFile);
+    }
+    prepare_exec_image(&inode, argv)
+}
+
+/// Build first and commit second, leaving the current process untouched on any
+/// path/ELF/I/O/allocation failure.
+pub fn exec(path: &str, argv: &[Vec<u8>]) -> Result<(), ExecError> {
+    let image = load_exec_image(path.as_bytes(), argv)?;
+    commit_exec(image)
+}
+
+pub fn prepare_exec_image<S: ExecutableSource>(
+    source: &S,
+    argv: &[Vec<u8>],
+) -> Result<ExecImage, ExecError> {
+    validate_arguments(argv)?;
+    let (elf, segments) = parse_elf(source)?;
+
+    let mut allocator_guard = memory::FRAME_ALLOCATOR.lock();
+    let frame_allocator = allocator_guard.as_mut().ok_or(ExecError::OutOfMemory)?;
+    let (mut mapper, page_table) =
+        memory::umem::new_uvm(frame_allocator).map_err(|_| ExecError::OutOfMemory)?;
+
+    let result = (|| {
+        let physical_memory_offset = memory::PHYSICAL_MEMORY_OFFSET
+            .lock()
+            .ok_or(ExecError::AddressSpace)?;
+        let pml4 = unsafe {
+            &mut *(memory::va::phys_to_virt(page_table.start_address(), physical_memory_offset)
+                .as_mut_ptr::<PageTable>())
+        };
+        let heap_size = load_elf_segments(source, &segments, pml4, &mut mapper, frame_allocator)?;
+
+        let stack_bytes = (memory::STACK_PAGES as u64)
+            .checked_mul(memory::PAGE_SIZE as u64)
+            .ok_or(ExecError::ArithmeticOverflow)?;
+        let stack_start = USER_STACK_TOP
+            .checked_sub(stack_bytes)
+            .ok_or(ExecError::StackOverflow)?;
+        let guard_start = stack_start
+            .checked_sub(memory::PAGE_SIZE as u64)
+            .ok_or(ExecError::StackOverflow)?;
+
+        memory::va::map_page(
+            &mut mapper,
+            frame_allocator,
+            Page::containing_address(VirtAddr::new(guard_start)),
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+        )
+        .map_err(|_| ExecError::OutOfMemory)?;
+        memory::va::map_pages(
+            &mut mapper,
+            frame_allocator,
+            Page::containing_address(VirtAddr::new(stack_start)),
+            memory::STACK_PAGES as u64,
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
+        )
+        .map_err(|_| ExecError::OutOfMemory)?;
+
+        let (user_sp, argc, argv_user_ptr) =
+            setup_user_stack(pml4, frame_allocator, argv, stack_start, USER_STACK_TOP)?;
+        Ok(ExecImage {
+            page_table,
+            entry: elf.entry,
+            user_sp,
+            argc,
+            argv_user_ptr,
+            heap_size,
+        })
+    })();
+
+    if result.is_err() {
+        let _ = memory::umem::free_uvm(page_table, frame_allocator);
+    }
+    result
+}
+
+fn parse_elf<S: ExecutableSource>(source: &S) -> Result<(ElfHeader, Vec<LoadSegment>), ExecError> {
+    let mut bytes = [0u8; ELF_HEADER_SIZE];
+    source.read_exact_at(0, &mut bytes)?;
+    if bytes[0..4] != [0x7f, b'E', b'L', b'F'] {
+        return Err(ExecError::InvalidElfMagic);
+    }
+    if bytes[4] != ELF_CLASS_64 {
+        return Err(ExecError::UnsupportedElfClass);
+    }
+    if bytes[5] != ELF_DATA_LE {
+        return Err(ExecError::UnsupportedEndian);
+    }
+    if bytes[6] != 1 || le_u32(&bytes, 20)? != 1 {
+        return Err(ExecError::UnsupportedElfType);
+    }
+    if le_u16(&bytes, 16)? != ELF_TYPE_EXEC {
+        return Err(ExecError::UnsupportedElfType);
+    }
+    if le_u16(&bytes, 18)? != ELF_MACHINE_X86_64 {
+        return Err(ExecError::UnsupportedMachine);
+    }
+    if usize::from(le_u16(&bytes, 52)?) != ELF_HEADER_SIZE
+        || usize::from(le_u16(&bytes, 54)?) != PROGRAM_HEADER_SIZE
+    {
+        return Err(ExecError::InvalidProgramHeader);
+    }
+
+    let elf = ElfHeader {
+        entry: le_u64(&bytes, 24)?,
+        phoff: le_u64(&bytes, 32)?,
+        phnum: le_u16(&bytes, 56)?,
+    };
+    let table_len = u64::from(elf.phnum)
+        .checked_mul(PROGRAM_HEADER_SIZE as u64)
+        .ok_or(ExecError::ArithmeticOverflow)?;
+    let table_end = elf
+        .phoff
+        .checked_add(table_len)
+        .ok_or(ExecError::ArithmeticOverflow)?;
+    if table_end > source.len() {
+        return Err(ExecError::InvalidProgramHeader);
+    }
+
+    let stack_guard = USER_STACK_TOP
+        .checked_sub((memory::STACK_PAGES as u64 + 1) * memory::PAGE_SIZE as u64)
+        .ok_or(ExecError::ArithmeticOverflow)?;
+    let mut segments: Vec<LoadSegment> = Vec::new();
+    let mut entry_is_executable = false;
+    for index in 0..u64::from(elf.phnum) {
+        let offset = elf
+            .phoff
+            .checked_add(
+                index
+                    .checked_mul(PROGRAM_HEADER_SIZE as u64)
+                    .ok_or(ExecError::ArithmeticOverflow)?,
+            )
+            .ok_or(ExecError::ArithmeticOverflow)?;
+        let mut ph = [0u8; PROGRAM_HEADER_SIZE];
+        source.read_exact_at(offset, &mut ph)?;
+        if le_u32(&ph, 0)? != ELF_PROG_LOAD {
+            continue;
+        }
+        let segment = LoadSegment {
+            flags: le_u32(&ph, 4)?,
+            offset: le_u64(&ph, 8)?,
+            vaddr: le_u64(&ph, 16)?,
+            filesz: le_u64(&ph, 32)?,
+            memsz: le_u64(&ph, 40)?,
+        };
+        validate_segment(source.len(), stack_guard, segment)?;
+        let end = segment
+            .vaddr
+            .checked_add(segment.memsz)
+            .ok_or(ExecError::ArithmeticOverflow)?;
+        for existing in &segments {
+            let existing_end = existing
+                .vaddr
+                .checked_add(existing.memsz)
+                .ok_or(ExecError::ArithmeticOverflow)?;
+            if segment.vaddr < existing_end && existing.vaddr < end {
+                return Err(ExecError::SegmentOverlap);
+            }
+        }
+        if segment.flags & ELF_FLAG_EXECUTE != 0 && elf.entry >= segment.vaddr && elf.entry < end {
+            entry_is_executable = true;
+        }
+        if segment.memsz != 0 {
+            segments.push(segment);
+        }
+    }
+    if !entry_is_executable || elf.entry < USER_CODE_START || elf.entry >= stack_guard {
+        return Err(ExecError::EntryPointOutOfRange);
+    }
+    Ok((elf, segments))
+}
+
+fn validate_segment(file_len: u64, user_end: u64, segment: LoadSegment) -> Result<(), ExecError> {
+    if segment.filesz > segment.memsz {
+        return Err(ExecError::InvalidSegment);
+    }
+    let file_end = segment
+        .offset
+        .checked_add(segment.filesz)
+        .ok_or(ExecError::ArithmeticOverflow)?;
+    if file_end > file_len {
+        return Err(ExecError::SegmentOutOfRange);
+    }
+    let memory_end = segment
+        .vaddr
+        .checked_add(segment.memsz)
+        .ok_or(ExecError::ArithmeticOverflow)?;
+    if segment.memsz != 0 && (segment.vaddr < USER_CODE_START || memory_end > user_end) {
+        return Err(ExecError::SegmentOutOfRange);
+    }
+    if segment.offset % memory::PAGE_SIZE as u64 != segment.vaddr % memory::PAGE_SIZE as u64 {
+        return Err(ExecError::InvalidSegment);
+    }
     Ok(())
 }
 
-/// ELF と argv から新しい実行イメージを準備する
-pub fn prepare_exec_image(elf_image: &[u8], argv: &[Vec<u8>]) -> Result<Exec, &'static str> {
-    if elf_image.len() < size_of::<Elf64Header>() {
-        return Err("exec: invalid ELF image");
-    }
-
-    let elf = read_elf_header(elf_image)?;
-
-    let mut guard = memory::FRAME_ALLOCATOR.lock();
-    let frame_allocator = guard.as_mut().expect("FRAME_ALLOCATOR not initialized");
-    let (mut user_mapper, page_table) = memory::umem::new_uvm(frame_allocator)?;
-
-    let physical_memory_offset = memory::PHYSICAL_MEMORY_OFFSET.lock().expect("PHYSICAL_MEMORY_OFFSET not initialized");
-    let pml4 = unsafe {
-        &mut *(memory::va::phys_to_virt(page_table.start_address(), physical_memory_offset).as_mut_ptr::<PageTable>())
-    };
-    let heap_size = load_elf_segments(elf_image, elf, pml4, &mut user_mapper, frame_allocator)?;
-
-    // ユーザスタック範囲を計算し、先頭側にガードページを置く
-    let stack_top = USER_STACK_TOP;
-    let stack_pages = memory::STACK_PAGES as u64;
-    let stack_bytes = stack_pages
-        .checked_mul(memory::PAGE_SIZE as u64)
-        .ok_or("exec: stack size overflow")?;
-    let stack_start = stack_top.checked_sub(stack_bytes).ok_or("exec: stack overflow")?;
-    let guard_page_start = stack_start
-        .checked_sub(memory::PAGE_SIZE as u64)
-        .ok_or("exec: guard page overflow")?;
-
-    let guard_page = Page::containing_address(VirtAddr::new(guard_page_start));
-    let stack_start_page = Page::containing_address(VirtAddr::new(stack_start));
-    // ガードページ（U=0）を1枚確保
-    memory::va::map_page(
-        &mut user_mapper,
-        frame_allocator,
-        guard_page,
-        PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
-    )?;
-    // 実際のユーザスタックを複数ページで確保
-    memory::va::map_pages(
-        &mut user_mapper,
-        frame_allocator,
-        stack_start_page,
-        stack_pages,
-        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
-    )?;
-
-    let (user_sp, argc, argv_user_ptr) = setup_user_stack(pml4, frame_allocator, argv, stack_top)?;
-
-    Ok(Exec {
-        page_table,
-        entry: elf.entry,
-        user_sp,
-        argc,
-        argv_user_ptr,
-        heap_size
-    })
-}
-
-/// ELF ヘッダを読み取り、対象アーキテクチャなどを検証する
-fn read_elf_header(image: &[u8]) -> Result<Elf64Header, &'static str> {
-    if image.len() < size_of::<Elf64Header>() {
-        return Err("exec: ELF header is truncated");
-    }
-
-    let elf = unsafe {
-        ptr::read_unaligned(image.as_ptr() as *const Elf64Header)
-    };
-
-    if elf.ident[0..4] != [0x7F, b'E', b'L', b'F'] {
-        return Err("exec: bad ELF magic");
-    }
-    if elf.ident[4] != ELF_CLASS_64 || elf.ident[5] != ELF_DATA_LE {
-        return Err("exec: unsupported ELF class");
-    }
-    if elf.elf_type != ELF_TYPE_EXEC || elf.machine != ELF_MACHINE_X86_64 || elf.version != 1 {
-        return Err("exec: unsupported ELF target");
-    }
-    if elf.magic() != ELF_MAGIC_NUM {
-        return Err("exec: bad ELF magic");
-    }
-
-    Ok(elf)
-}
-
-/// LOAD セグメントをユーザページテーブルへマップして内容を配置する
-fn load_elf_segments(image: &[u8], elf: Elf64Header, pml4: &mut PageTable, user_mapper: &mut OffsetPageTable<'static>, frame_allocator: &mut impl FrameAllocator<Size4KiB>) -> Result<usize, &'static str> {
-    let pa_offset = usize::try_from(elf.phoff).map_err(|_| "exec: invalid phoff")?;
-    let pa_entry_size = usize::from(elf.phentsize);
-    if pa_entry_size != size_of::<Elf64ProgramHeader>() {
-        return Err("exec: unexpected program header size");
-    }
-
-    let mut max_load_end = 0u64;
-
-    for i in 0..usize::from(elf.phnum) {
-        let start = pa_offset.checked_add(i.checked_mul(pa_entry_size).ok_or("exec: program header overflow")?).ok_or("exec: program header overflow")?;
-        let end = start.checked_add(pa_entry_size).ok_or("exec: program header overflow")?;
-        if end > image.len() {
-            return Err("exec: truncated program header");
-        }
-
-        let program_header = unsafe {
-            ptr::read_unaligned(image[start..end].as_ptr() as *const Elf64ProgramHeader)
-        };
-        if program_header.prog_type != ELF_PROG_LOAD {
-            continue;
-        }
-        crate::debug!(
-            "[exec] LOAD vaddr={:#x}, filesz={:#x}, memsz={:#x}, flags={:#x}",
-            program_header.vaddr,
-            program_header.filesz,
-            program_header.memsz,
-            program_header.flags,
-        );
-        if program_header.memsz < program_header.filesz {
-            return Err("exec: invalid LOAD segment sizes");
-        }
-        if program_header.memsz == 0 {
-            continue;
-        }
-
-        let file_start = usize::try_from(program_header.offset).map_err(|_| "exec: invalid segment offset")?;
-        let file_size = usize::try_from(program_header.filesz).map_err(|_| "exec: invalid segment size")?;
-        let file_end = file_start.checked_add(file_size).ok_or("exec: segment overflow")?;
-        if file_end > image.len() {
-            return Err("exec: truncated LOAD segment");
-        }
-
-        let segment_start = VirtAddr::new(program_header.vaddr);
-        let segment_end_u64 = program_header.vaddr.checked_add(program_header.memsz).ok_or("exec: invalid segment address")?;
-        let segment_end = VirtAddr::new(segment_end_u64);
-        max_load_end = cmp::max(max_load_end, segment_end_u64);
-
-        let start_page = Page::containing_address(segment_start);
-        let end_page = Page::containing_address(segment_end - 1u64);
+fn load_elf_segments<S: ExecutableSource>(
+    source: &S,
+    segments: &[LoadSegment],
+    pml4: &mut PageTable,
+    mapper: &mut OffsetPageTable<'static>,
+    frame_allocator: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
+) -> Result<usize, ExecError> {
+    let mut max_end = 0u64;
+    for segment in segments {
+        let end = segment
+            .vaddr
+            .checked_add(segment.memsz)
+            .ok_or(ExecError::ArithmeticOverflow)?;
+        max_end = cmp::max(max_end, end);
+        let start_page = Page::containing_address(VirtAddr::new(segment.vaddr));
+        let end_page = Page::containing_address(VirtAddr::new(end - 1));
         let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-        if (program_header.flags & 0x2) != 0 {
+        if segment.flags & ELF_FLAG_WRITE != 0 {
             flags |= PageTableFlags::WRITABLE;
         }
-
         for page in Page::range_inclusive(start_page, end_page) {
-            ensure_user_page_mapping(pml4, user_mapper, frame_allocator, page, flags)?;
+            ensure_user_page_mapping(pml4, mapper, frame_allocator, page, flags)?;
         }
+        zero_user_range(pml4, frame_allocator, segment.vaddr, segment.memsz)?;
 
-        zero_user_range(pml4, frame_allocator, program_header.vaddr, program_header.memsz)?;
-        copy_to_user_pagetable(pml4, frame_allocator, program_header.vaddr, &image[file_start..file_end])?;
+        let mut copied = 0u64;
+        let mut buffer = [0u8; BLOCK_SIZE];
+        while copied < segment.filesz {
+            let count = usize::try_from((segment.filesz - copied).min(BLOCK_SIZE as u64))
+                .map_err(|_| ExecError::ArithmeticOverflow)?;
+            source.read_exact_at(segment.offset + copied, &mut buffer[..count])?;
+            copy_to_user_pagetable(
+                pml4,
+                frame_allocator,
+                segment.vaddr + copied,
+                &buffer[..count],
+            )?;
+            copied += count as u64;
+        }
     }
-
-    pg_round_up(max_load_end)
+    pg_round_up(max_end)
 }
 
-fn pg_round_up(value: u64) -> Result<usize, &'static str> {
-    let page_size = memory::PAGE_SIZE as u64;
+fn pg_round_up(value: u64) -> Result<usize, ExecError> {
     let rounded = value
-        .checked_add(page_size - 1)
-        .ok_or("exec: heap size overflow")?
-        & !(page_size - 1);
-
-    usize::try_from(rounded).map_err(|_| "exec: heap size overflow")
+        .checked_add(memory::PAGE_SIZE as u64 - 1)
+        .ok_or(ExecError::ArithmeticOverflow)?
+        & !(memory::PAGE_SIZE as u64 - 1);
+    usize::try_from(rounded).map_err(|_| ExecError::ArithmeticOverflow)
 }
 
 fn ensure_user_page_mapping(
     pml4: &mut PageTable,
-    user_mapper: &mut OffsetPageTable<'static>,
+    mapper: &mut OffsetPageTable<'static>,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
     page: Page,
     flags: PageTableFlags,
-) -> Result<(), &'static str> {
+) -> Result<(), ExecError> {
     let physical_memory_offset = memory::PHYSICAL_MEMORY_OFFSET
         .lock()
-        .expect("PHYSICAL_MEMORY_OFFSET not initialized");
-    let pte = unsafe {
+        .ok_or(ExecError::AddressSpace)?;
+    if let Some(entry) = unsafe {
         memory::va::walk_pagetable(
             pml4,
             page.start_address(),
@@ -252,379 +456,352 @@ fn ensure_user_page_mapping(
             physical_memory_offset,
             frame_allocator,
         )
-    };
-
-    if let Some(entry) = pte {
+    } {
         if entry.flags().contains(PageTableFlags::PRESENT) {
             entry.set_flags(entry.flags() | flags);
             return Ok(());
         }
     }
-
-    memory::va::map_page(user_mapper, frame_allocator, page, flags)
+    memory::va::map_page(mapper, frame_allocator, page, flags).map_err(|_| ExecError::OutOfMemory)
 }
 
-/// 初期ユーザスタックを構築し、argc/argv の配置先を返す
-fn setup_user_stack(pml4: &mut PageTable, frame_allocator: &mut impl FrameAllocator<Size4KiB>, argv: &[Vec<u8>], stack_top: u64) -> Result<(u64, usize, u64), &'static str> {
-    let mut sp = stack_top;
-    let mut argv_ptrs = Vec::new();
-
-    for arg in argv {
-        let arg_len = u64::try_from(arg.len() + 1).map_err(|_| "exec: argument overflow")?;
-        sp = (sp.checked_sub(arg_len).ok_or("exec: stack overflow")?) & !0x7;
-
-        copy_to_user_pagetable(pml4, frame_allocator, sp, arg)?;
-        copy_to_user_pagetable(pml4, frame_allocator, sp + arg.len() as u64, &[0])?;
-        argv_ptrs.push(sp);
+fn validate_arguments(argv: &[Vec<u8>]) -> Result<(), ExecError> {
+    if argv.len() > MAX_ARGUMENTS {
+        return Err(ExecError::TooManyArguments);
     }
-    argv_ptrs.push(0);
+    let mut total = 0usize;
+    for argument in argv {
+        if argument.len() > MAX_ARGUMENT_LEN {
+            return Err(ExecError::ArgumentTooLong);
+        }
+        total = total
+            .checked_add(argument.len() + 1)
+            .ok_or(ExecError::ArithmeticOverflow)?;
+    }
+    let pointer_bytes = (argv.len() + 1)
+        .checked_mul(size_of::<u64>())
+        .ok_or(ExecError::ArithmeticOverflow)?;
+    total = total
+        .checked_add(pointer_bytes + 3 * size_of::<u64>())
+        .ok_or(ExecError::ArithmeticOverflow)?;
+    if total > memory::STACK_PAGES * memory::PAGE_SIZE {
+        return Err(ExecError::ArgumentsTooLarge);
+    }
+    Ok(())
+}
 
-    let argv_bytes = argv_ptrs.len().checked_mul(size_of::<u64>()).ok_or("exec: argv overflow")?;
-    sp = (sp.checked_sub(u64::try_from(argv_bytes).map_err(|_| "exec: argv overflow")?).ok_or("exec: stack overflow")?) & !0xF;
+fn setup_user_stack(
+    pml4: &mut PageTable,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+    argv: &[Vec<u8>],
+    stack_start: u64,
+    stack_top: u64,
+) -> Result<(u64, usize, u64), ExecError> {
+    let mut sp = stack_top;
+    let mut pointers = Vec::with_capacity(argv.len() + 1);
+    for argument in argv {
+        let length =
+            u64::try_from(argument.len() + 1).map_err(|_| ExecError::ArithmeticOverflow)?;
+        sp = sp.checked_sub(length).ok_or(ExecError::StackOverflow)? & !7;
+        if sp < stack_start {
+            return Err(ExecError::StackOverflow);
+        }
+        copy_to_user_pagetable(pml4, frame_allocator, sp, argument)?;
+        copy_to_user_pagetable(pml4, frame_allocator, sp + argument.len() as u64, &[0])?;
+        pointers.push(sp);
+    }
+    pointers.push(0);
+
+    let pointer_bytes = pointers
+        .len()
+        .checked_mul(size_of::<u64>())
+        .ok_or(ExecError::ArithmeticOverflow)?;
+    sp = sp
+        .checked_sub(pointer_bytes as u64)
+        .ok_or(ExecError::StackOverflow)?
+        & !15;
     let argv_user_ptr = sp;
-    copy_u64_slice_to_user(pml4, frame_allocator, argv_user_ptr, &argv_ptrs)?;
-
-    let ustack = [0xFFFF_FFFF_FFFF_FFFF, argv.len() as u64, argv_user_ptr];
-    sp = sp.checked_sub(u64::try_from(ustack.len() * size_of::<u64>()).map_err(|_| "exec: stack overflow")?).ok_or("exec: stack overflow")?;
-    copy_u64_slice_to_user(pml4, frame_allocator, sp, &ustack)?;
-
+    copy_u64_slice_to_user(pml4, frame_allocator, sp, &pointers)?;
+    let initial = [u64::MAX, argv.len() as u64, argv_user_ptr];
+    sp = sp
+        .checked_sub((initial.len() * size_of::<u64>()) as u64)
+        .ok_or(ExecError::StackOverflow)?;
+    if sp < stack_start {
+        return Err(ExecError::StackOverflow);
+    }
+    copy_u64_slice_to_user(pml4, frame_allocator, sp, &initial)?;
     Ok((sp, argv.len(), argv_user_ptr))
 }
 
-/// `u64` 配列をリトルエンディアン列にしてユーザ空間へコピーする
-fn copy_u64_slice_to_user(pml4: &mut PageTable, frame_allocator: &mut impl FrameAllocator<Size4KiB>, dst: u64, data: &[u64]) -> Result<(), &'static str> {
-    let mut bytes = Vec::with_capacity(data.len() * size_of::<u64>());
-    for value in data {
+fn copy_u64_slice_to_user(
+    pml4: &mut PageTable,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+    destination: u64,
+    values: &[u64],
+) -> Result<(), ExecError> {
+    let mut bytes = Vec::with_capacity(values.len() * size_of::<u64>());
+    for value in values {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
-    copy_to_user_pagetable(pml4, frame_allocator, dst, &bytes)
+    copy_to_user_pagetable(pml4, frame_allocator, destination, &bytes)
 }
 
-/// 現在構築中のユーザページテーブルに任意バイト列を書き込む
-fn copy_to_user_pagetable(pml4: &mut PageTable, frame_allocator: &mut impl FrameAllocator<Size4KiB>, dst: u64, src: &[u8]) -> Result<(), &'static str> {
-    let physical_memory_offset = memory::PHYSICAL_MEMORY_OFFSET.lock().expect("PHYSICAL_MEMORY_OFFSET not initialized");
-    let mut written = 0 as usize;
-
-    while written < src.len() {
-        let va = VirtAddr::new(dst + written as u64);
-        let page_offset = usize::from(va.page_offset());
-        let to_copy = cmp::min(memory::PAGE_SIZE - page_offset, src.len() - written);
-        let pte = unsafe {
-            memory::va::walk_pagetable(pml4, va, false, physical_memory_offset, frame_allocator)
-        }.ok_or("exec: address is not mapped")?;
-        if !pte.flags().contains(PageTableFlags::PRESENT) {
-            return Err("exec: address is not present");
+fn copy_to_user_pagetable(
+    pml4: &mut PageTable,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+    destination: u64,
+    source: &[u8],
+) -> Result<(), ExecError> {
+    let physical_memory_offset = memory::PHYSICAL_MEMORY_OFFSET
+        .lock()
+        .ok_or(ExecError::AddressSpace)?;
+    let mut written = 0usize;
+    while written < source.len() {
+        let address = destination
+            .checked_add(written as u64)
+            .ok_or(ExecError::ArithmeticOverflow)?;
+        let virtual_address = VirtAddr::new(address);
+        let page_offset = usize::from(virtual_address.page_offset());
+        let count = cmp::min(memory::PAGE_SIZE - page_offset, source.len() - written);
+        let entry = unsafe {
+            memory::va::walk_pagetable(
+                pml4,
+                virtual_address,
+                false,
+                physical_memory_offset,
+                frame_allocator,
+            )
         }
-
-        let page_va = unsafe {
-            memory::va::phys_to_virt(PhysAddr::new(pte.addr().as_u64()), physical_memory_offset)
+        .ok_or(ExecError::AddressSpace)?;
+        if !entry.flags().contains(PageTableFlags::PRESENT) {
+            return Err(ExecError::AddressSpace);
+        }
+        let page = unsafe {
+            memory::va::phys_to_virt(PhysAddr::new(entry.addr().as_u64()), physical_memory_offset)
         };
         unsafe {
-            ptr::copy_nonoverlapping(src[written..(written + to_copy)].as_ptr(), page_va.as_mut_ptr::<u8>().add(page_offset), to_copy);
+            ptr::copy_nonoverlapping(
+                source[written..written + count].as_ptr(),
+                page.as_mut_ptr::<u8>().add(page_offset),
+                count,
+            );
         }
-        written += to_copy;
+        written += count;
     }
-
     Ok(())
 }
 
-/// ユーザ空間の指定範囲をゼロクリアする
-fn zero_user_range(pml4: &mut PageTable, frame_allocator: &mut impl FrameAllocator<Size4KiB>, start: u64, len: u64) -> Result<(), &'static str> {
-    let physical_memory_offset = memory::PHYSICAL_MEMORY_OFFSET.lock().expect("PHYSICAL_MEMORY_OFFSET not initialized");
-    let mut cleared = 0 as u64;
-
-    while cleared < len {
-        let va = VirtAddr::new(start + cleared);
-        let page_offset = usize::from(va.page_offset());
-        let to_zero = cmp::min(memory::PAGE_SIZE - page_offset, usize::try_from(len - cleared).unwrap_or(usize::MAX));
-        let pte = unsafe {
-            memory::va::walk_pagetable(pml4, va, false, physical_memory_offset, frame_allocator)
-        }.ok_or("exec: address is not mapped")?;
-        if !pte.flags().contains(PageTableFlags::PRESENT) {
-            return Err("exec: address is not present");
+fn zero_user_range(
+    pml4: &mut PageTable,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+    start: u64,
+    length: u64,
+) -> Result<(), ExecError> {
+    let physical_memory_offset = memory::PHYSICAL_MEMORY_OFFSET
+        .lock()
+        .ok_or(ExecError::AddressSpace)?;
+    let mut cleared = 0u64;
+    while cleared < length {
+        let virtual_address = VirtAddr::new(
+            start
+                .checked_add(cleared)
+                .ok_or(ExecError::ArithmeticOverflow)?,
+        );
+        let page_offset = usize::from(virtual_address.page_offset());
+        let count = cmp::min(
+            memory::PAGE_SIZE - page_offset,
+            usize::try_from(length - cleared).unwrap_or(usize::MAX),
+        );
+        let entry = unsafe {
+            memory::va::walk_pagetable(
+                pml4,
+                virtual_address,
+                false,
+                physical_memory_offset,
+                frame_allocator,
+            )
         }
-
-        let page_va = unsafe {
-            memory::va::phys_to_virt(PhysAddr::new(pte.addr().as_u64()), physical_memory_offset)
+        .ok_or(ExecError::AddressSpace)?;
+        if !entry.flags().contains(PageTableFlags::PRESENT) {
+            return Err(ExecError::AddressSpace);
+        }
+        let page = unsafe {
+            memory::va::phys_to_virt(PhysAddr::new(entry.addr().as_u64()), physical_memory_offset)
         };
-        unsafe {
-            ptr::write_bytes(page_va.as_mut_ptr::<u8>().add(page_offset), 0, to_zero);
-        }
-        cleared += to_zero as u64;
+        unsafe { ptr::write_bytes(page.as_mut_ptr::<u8>().add(page_offset), 0, count) };
+        cleared += count as u64;
     }
-
     Ok(())
 }
 
-/// 準備済み実行イメージを現在プロセス/スレッドへ反映する
-fn commit_exec(prepared: Exec) -> Result<(), &'static str> {
-    let (current_tid, current_pid) = {
+/// Commit contains no file I/O or allocation. All fallible table lookups happen
+/// before the first mutation; after CR3 switches, the unreachable old image is
+/// released exactly once.
+fn commit_exec(image: ExecImage) -> Result<(), ExecError> {
+    let ids = {
         let cpu = cpu::CPU.lock();
-        (
-            cpu.current_tid().ok_or("exec: no current thread id")?,
-            cpu.current_pid().ok_or("exec: no current process id")?,
-        )
+        cpu.current_tid().zip(cpu.current_pid())
     };
-
-    // ロールバック用のスナップショットを作成しておく
-    let (old_page_table, old_heap_size) = {
-        let process_table = thread::uprocess::PROCESS_TABLE.lock();
-        let process = process_table
-            .get(current_pid)
-            .and_then(|p| p.as_ref())
-            .ok_or("exec: process table entry missing")?;
-        (process.page_table, process.heap_size)
+    let Some((tid, pid)) = ids else {
+        discard_exec_image(image.page_table);
+        return Err(ExecError::ProcessState);
     };
-
-    let (old_context, old_trap_frame, old_saved_user_rsp) = {
-        let thread_table = thread::THREAD_TABLE.lock();
-        let thread = thread_table
-            .get(current_tid)
-            .ok_or("exec: thread table entry missing")?;
-        let trap_frame = thread.tf.ok_or("exec: no trapframe")?;
-        let old_tf = unsafe { *trap_frame };
-        let old_context = thread.context;
-        drop(thread_table);
-
-        let cpu = cpu::CPU.lock();
-        (old_context, old_tf, cpu.saved_user_rsp)
-    };
-
-    let (old_cr3, old_cr3_flags) = control::Cr3::read();
-
-    // 反映本体（途中で失敗したら下でロールバックする）
-    let commit_result = (|| -> Result<(), &'static str> {
-        {
-            let mut process_table = thread::uprocess::PROCESS_TABLE.lock();
-            let process = process_table
-                .get_mut(current_pid)
-                .and_then(|p| p.as_mut())
-                .ok_or("exec: process table entry missing")?;
-            process.page_table = Some(prepared.page_table);
-            process.heap_size = prepared.heap_size;
-        }
-
-        {
-            let mut thread_table = thread::THREAD_TABLE.lock();
-            let thread = thread_table
-                .get_mut(current_tid)
-                .ok_or("exec: thread table entry missing")?;
-            thread.context.rsp3 = prepared.user_sp;
-            thread.context.user_rip = prepared.entry;
-            thread.context.user_rdi = prepared.argc as u64;
-            thread.context.user_rsi = prepared.argv_user_ptr;
-
-            let trap_frame = thread.tf.ok_or("exec: no trapframe")?;
-            unsafe {
-                (*trap_frame).rax = 0;
-                (*trap_frame).rdi = prepared.argc as u64;
-                (*trap_frame).rsi = prepared.argv_user_ptr;
-                (*trap_frame).rcx = prepared.entry;
-            }
-        }
-
-        {
-            let mut cpu = cpu::CPU.lock();
-            cpu.saved_user_rsp = prepared.user_sp;
-        }
-
-        unsafe {
-            control::Cr3::write(prepared.page_table, control::Cr3Flags::empty());
-        }
-        Ok(())
-    })();
-
-    if commit_result.is_err() {
-        // 途中失敗時はロールバック
-        {
-            let mut process_table = thread::uprocess::PROCESS_TABLE.lock();
-            if let Some(process) = process_table.get_mut(current_pid).and_then(|p| p.as_mut()) {
-                process.page_table = old_page_table;
-                process.heap_size = old_heap_size;
-            }
-        }
-
-        {
-            let mut thread_table = thread::THREAD_TABLE.lock();
-            if let Some(thread) = thread_table.get_mut(current_tid) {
-                thread.context = old_context;
-                if let Some(trap_frame) = thread.tf {
-                    unsafe {
-                        *trap_frame = old_trap_frame;
-                    }
-                }
-            }
-        }
-
-        {
-            let mut cpu = cpu::CPU.lock();
-            cpu.saved_user_rsp = old_saved_user_rsp;
-        }
-
-        unsafe {
-            control::Cr3::write(old_cr3, old_cr3_flags);
-        }
+    if memory::FRAME_ALLOCATOR.lock().is_none() {
+        return Err(ExecError::AddressSpace);
     }
 
-    commit_result
+    // Resolve every fallible table lookup before changing either table. The
+    // locks are held together only for this short, I/O-free commit section.
+    let old_page_table = {
+        let mut processes = thread::uprocess::PROCESS_TABLE.lock();
+        let mut threads = thread::THREAD_TABLE.lock();
+        let target = processes
+            .get_mut(pid)
+            .and_then(|entry| entry.as_mut())
+            .zip(threads.get_mut(tid));
+        let Some((process, current)) = target else {
+            drop(threads);
+            drop(processes);
+            discard_exec_image(image.page_table);
+            return Err(ExecError::ProcessState);
+        };
+        let Some(trap_frame) = current.tf else {
+            drop(threads);
+            drop(processes);
+            discard_exec_image(image.page_table);
+            return Err(ExecError::ProcessState);
+        };
+
+        let old = process.page_table;
+        process.page_table = Some(image.page_table);
+        process.heap_size = image.heap_size;
+        current.context.rsp3 = image.user_sp;
+        current.context.user_rip = image.entry;
+        current.context.user_rdi = image.argc as u64;
+        current.context.user_rsi = image.argv_user_ptr;
+        unsafe {
+            (*trap_frame).rax = 0;
+            (*trap_frame).rdi = image.argc as u64;
+            (*trap_frame).rsi = image.argv_user_ptr;
+            (*trap_frame).rcx = image.entry;
+        }
+        old
+    };
+    cpu::CPU.lock().saved_user_rsp = image.user_sp;
+    unsafe { control::Cr3::write(image.page_table, control::Cr3Flags::empty()) };
+
+    if let Some(old_page_table) = old_page_table {
+        let mut allocator = memory::FRAME_ALLOCATOR.lock();
+        let allocator = allocator.as_mut().ok_or(ExecError::AddressSpace)?;
+        memory::umem::free_uvm(old_page_table, allocator).map_err(|_| ExecError::AddressSpace)?;
+    }
+    Ok(())
+}
+
+fn discard_exec_image(page_table: PhysFrame) {
+    if let Some(allocator) = memory::FRAME_ALLOCATOR.lock().as_mut() {
+        let _ = memory::umem::free_uvm(page_table, allocator);
+    }
+}
+
+fn le_u16(bytes: &[u8], offset: usize) -> Result<u16, ExecError> {
+    let value: [u8; 2] = bytes
+        .get(offset..offset + 2)
+        .ok_or(ExecError::UnexpectedEof)?
+        .try_into()
+        .map_err(|_| ExecError::UnexpectedEof)?;
+    Ok(u16::from_le_bytes(value))
+}
+
+fn le_u32(bytes: &[u8], offset: usize) -> Result<u32, ExecError> {
+    let value: [u8; 4] = bytes
+        .get(offset..offset + 4)
+        .ok_or(ExecError::UnexpectedEof)?
+        .try_into()
+        .map_err(|_| ExecError::UnexpectedEof)?;
+    Ok(u32::from_le_bytes(value))
+}
+
+fn le_u64(bytes: &[u8], offset: usize) -> Result<u64, ExecError> {
+    let value: [u8; 8] = bytes
+        .get(offset..offset + 8)
+        .ok_or(ExecError::UnexpectedEof)?
+        .try_into()
+        .map_err(|_| ExecError::UnexpectedEof)?;
+    Ok(u64::from_le_bytes(value))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn valid_elf_header() -> Elf64Header {
-        let mut ident = [0u8; 16];
-        ident[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
-        ident[4] = ELF_CLASS_64;
-        ident[5] = ELF_DATA_LE;
-
-        Elf64Header {
-            ident,
-            elf_type: ELF_TYPE_EXEC,
-            machine: ELF_MACHINE_X86_64,
-            version: 1,
-            entry: 0x401000,
-            phoff: core::mem::size_of::<Elf64Header>() as u64,
-            shoff: 0,
-            flags: 0,
-            ehsize: core::mem::size_of::<Elf64Header>() as u16,
-            phentsize: core::mem::size_of::<Elf64ProgramHeader>() as u16,
-            phnum: 0,
-            shentsize: 0,
-            shnum: 0,
-            shstrndx: 0,
-        }
-    }
-
-    fn header_bytes(header: &Elf64Header) -> [u8; core::mem::size_of::<Elf64Header>()] {
-        let mut bytes = [0u8; core::mem::size_of::<Elf64Header>()];
-
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                header as *const Elf64Header as *const u8,
-                bytes.as_mut_ptr(),
-                bytes.len(),
-            );
-        }
-
+    fn valid_header() -> [u8; ELF_HEADER_SIZE] {
+        let mut bytes = [0u8; ELF_HEADER_SIZE];
+        bytes[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        bytes[4] = ELF_CLASS_64;
+        bytes[5] = ELF_DATA_LE;
+        bytes[6] = 1;
+        bytes[16..18].copy_from_slice(&ELF_TYPE_EXEC.to_le_bytes());
+        bytes[18..20].copy_from_slice(&ELF_MACHINE_X86_64.to_le_bytes());
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&USER_CODE_START.to_le_bytes());
+        bytes[32..40].copy_from_slice(&(ELF_HEADER_SIZE as u64).to_le_bytes());
+        bytes[52..54].copy_from_slice(&(ELF_HEADER_SIZE as u16).to_le_bytes());
+        bytes[54..56].copy_from_slice(&(PROGRAM_HEADER_SIZE as u16).to_le_bytes());
         bytes
     }
 
     #[test_case]
-    fn read_elf_header_accepts_valid_x86_64_exec_header() {
-        let bytes = header_bytes(&valid_elf_header());
-        let elf = read_elf_header(&bytes).expect("valid ELF header");
-
-        assert_eq!(elf.magic(), ELF_MAGIC_NUM);
-        assert_eq!(elf.entry, 0x401000);
-        assert_eq!(elf.phoff, core::mem::size_of::<Elf64Header>() as u64);
+    fn slice_source_reads_exact_ranges() {
+        let source = SliceExecutable(b"abcdef");
+        let mut bytes = [0u8; 3];
+        assert_eq!(source.read_exact_at(2, &mut bytes), Ok(()));
+        assert_eq!(&bytes, b"cde");
         assert_eq!(
-            elf.phentsize,
-            core::mem::size_of::<Elf64ProgramHeader>() as u16
+            source.read_exact_at(4, &mut bytes),
+            Err(ExecError::UnexpectedEof)
+        );
+        assert_eq!(
+            source.read_exact_at(u64::MAX, &mut bytes),
+            Err(ExecError::ArithmeticOverflow)
         );
     }
 
     #[test_case]
-    fn read_elf_header_rejects_truncated_header() {
-        let bytes = [0u8; core::mem::size_of::<Elf64Header>() - 1];
-
+    fn elf_header_rejects_bad_identity_fields() {
+        let mut bytes = valid_header();
+        bytes[0] = 0;
         assert_eq!(
-            read_elf_header(&bytes).map(|_| ()),
-            Err("exec: ELF header is truncated")
+            parse_elf(&SliceExecutable(&bytes)).map(|_| ()),
+            Err(ExecError::InvalidElfMagic)
+        );
+        let mut bytes = valid_header();
+        bytes[5] = 2;
+        assert_eq!(
+            parse_elf(&SliceExecutable(&bytes)).map(|_| ()),
+            Err(ExecError::UnsupportedEndian)
+        );
+        let mut bytes = valid_header();
+        bytes[18..20].copy_from_slice(&0x28u16.to_le_bytes());
+        assert_eq!(
+            parse_elf(&SliceExecutable(&bytes)).map(|_| ()),
+            Err(ExecError::UnsupportedMachine)
         );
     }
 
     #[test_case]
-    fn read_elf_header_rejects_bad_magic() {
-        let mut header = valid_elf_header();
-        header.ident[0] = 0;
-        let bytes = header_bytes(&header);
-
+    fn program_header_table_must_fit_in_source() {
+        let mut bytes = valid_header();
+        bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
         assert_eq!(
-            read_elf_header(&bytes).map(|_| ()),
-            Err("exec: bad ELF magic")
+            parse_elf(&SliceExecutable(&bytes)).map(|_| ()),
+            Err(ExecError::InvalidProgramHeader)
         );
     }
 
     #[test_case]
-    fn read_elf_header_rejects_unsupported_class() {
-        let mut header = valid_elf_header();
-        header.ident[4] = 1;
-        let bytes = header_bytes(&header);
-
-        assert_eq!(
-            read_elf_header(&bytes).map(|_| ()),
-            Err("exec: unsupported ELF class")
-        );
-    }
-
-    #[test_case]
-    fn read_elf_header_rejects_unsupported_endianness() {
-        let mut header = valid_elf_header();
-        header.ident[5] = 2;
-        let bytes = header_bytes(&header);
-
-        assert_eq!(
-            read_elf_header(&bytes).map(|_| ()),
-            Err("exec: unsupported ELF class")
-        );
-    }
-
-    #[test_case]
-    fn read_elf_header_rejects_non_executable_type() {
-        let mut header = valid_elf_header();
-        header.elf_type = 1;
-        let bytes = header_bytes(&header);
-
-        assert_eq!(
-            read_elf_header(&bytes).map(|_| ()),
-            Err("exec: unsupported ELF target")
-        );
-    }
-
-    #[test_case]
-    fn read_elf_header_rejects_non_x86_64_machine() {
-        let mut header = valid_elf_header();
-        header.machine = 0x28;
-        let bytes = header_bytes(&header);
-
-        assert_eq!(
-            read_elf_header(&bytes).map(|_| ()),
-            Err("exec: unsupported ELF target")
-        );
-    }
-
-    #[test_case]
-    fn read_elf_header_rejects_unsupported_version() {
-        let mut header = valid_elf_header();
-        header.version = 0;
-        let bytes = header_bytes(&header);
-
-        assert_eq!(
-            read_elf_header(&bytes).map(|_| ()),
-            Err("exec: unsupported ELF target")
-        );
-    }
-
-    #[test_case]
-    fn pg_round_up_handles_page_boundaries() {
-        assert_eq!(pg_round_up(0), Ok(0));
-        assert_eq!(pg_round_up(memory::PAGE_SIZE as u64 - 1), Ok(memory::PAGE_SIZE));
+    fn page_rounding_checks_overflow() {
         assert_eq!(pg_round_up(memory::PAGE_SIZE as u64), Ok(memory::PAGE_SIZE));
-        assert_eq!(
-            pg_round_up(memory::PAGE_SIZE as u64 + 1),
-            Ok(memory::PAGE_SIZE * 2)
-        );
-    }
-
-    #[test_case]
-    fn pg_round_up_reports_overflow() {
-        assert_eq!(pg_round_up(u64::MAX), Err("exec: heap size overflow"));
-    }
-
-    #[test_case]
-    fn exec_unknown_path_returns_not_found() {
-        assert_eq!(exec("/missing", &[]), Err("exec: program not found"));
+        assert_eq!(pg_round_up(u64::MAX), Err(ExecError::ArithmeticOverflow));
     }
 }

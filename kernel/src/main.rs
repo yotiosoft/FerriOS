@@ -47,7 +47,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     console::init(&mut boot_info.framebuffer);
     scheduler::init(Box::new(scheduler::round_robin::RoundRobin));
     println!("done.");
-    
+
     let console_mode = console::CONSOLE.lock().get();
     println!("console-mode: {:?}", console_mode);
 
@@ -83,6 +83,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     debug!("\treference count is {} now", Rc::strong_count(&cloned_reference));
     println!("done.");
 
+    print!("initializing root filesystem.. ");
+    ferrios::fs::init_embedded_root().expect("failed to initialize root filesystem");
+    println!("done.");
+
     #[cfg(test)]
     test_main();
     
@@ -94,7 +98,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     println!("done.");
 
     // ユーザプロセス作成
-    thread::uprocess::create_user_process_from_path("/init").expect("failed to create user process");
+    thread::uprocess::create_user_process_from_path("/init")
+        .expect("failed to start /init from root filesystem");
 
     println!("");
     debug!("Starting the scheduler..");

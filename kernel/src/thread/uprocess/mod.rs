@@ -78,8 +78,7 @@ lazy_static! {
 
 /// 実行する ELF ファイルを指定してユーザプロセスを生成
 pub fn create_user_process_from_path(path: &str) -> Result<(), &'static str> {
-    let elf = exec::user_programs::lookup(path).ok_or("program not found")?;
-    let prepared = exec::prepare_exec_image(elf, &[])?;
+    let prepared = exec::load_exec_image(path.as_bytes(), &[]).map_err(exec::ExecError::as_str)?;
 
     let mut process = alloc_proc()?;
     process.page_table = Some(prepared.page_table);
