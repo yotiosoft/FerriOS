@@ -2,7 +2,6 @@ use crate::gdt;
 use crate::hlt_loop;
 use crate::println;
 use crate::scheduler;
-use crate::syscall;
 use lazy_static::lazy_static;
 use pic8259::ChainedPics;
 use spin::{self, Mutex};
@@ -101,10 +100,6 @@ extern "x86-interrupt" fn timer_interrupt_handler(stack_frame: InterruptStackFra
 
     let from_user = stack_frame.code_segment.0 & 0b11 == 3;
 
-    if from_user {
-        syscall::exit_if_current_process_killed();
-    }
-
     #[cfg(feature = "debug_mode")]
     {
         // CS の下位2ビットが CPL（現在の特権レベル）
@@ -121,8 +116,13 @@ extern "x86-interrupt" fn timer_interrupt_handler(stack_frame: InterruptStackFra
         }
     }
 
-    if from_user {
-        syscall::exit_if_current_process_killed();
+    let killed = from_user
+        && crate::cpu::CPU
+            .lock()
+            .current_process()
+            .is_some_and(|process| process.killed);
+    if killed {
+        crate::thread::uprocess::syscalls::exit_from_interrupt();
     }
 
     unsafe {

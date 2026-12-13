@@ -1,12 +1,29 @@
 pub mod bcache;
 pub mod block;
 pub mod dir;
+pub mod file;
 pub mod inode;
 pub mod layout;
 pub mod superblock;
 
 pub use dir::{DirLookup, ParentLookup, lookup_dir, name_eq, namei, namei_parent, next_component};
 pub use superblock::{FileSystem, FsError, read_superblock, validate_superblock};
+
+pub(crate) type RootInodeCache =
+    inode::InodeCache<'static, bcache::RootBlockDevice, { bcache::NBUF }>;
+pub(crate) type RootInodeRef =
+    inode::InodeRef<'static, 'static, bcache::RootBlockDevice, { bcache::NBUF }>;
+
+static ROOT_INODES: conquer_once::spin::OnceCell<RootInodeCache> =
+    conquer_once::spin::OnceCell::uninit();
+
+pub(crate) fn root_inodes() -> Result<&'static RootInodeCache, FsError> {
+    ROOT_INODES
+        .get()
+        .ok_or(FsError::Buffer(bcache::BufferError::Block(
+            block::BlockError::NotInitialized,
+        )))
+}
 
 pub fn init() -> Result<(), bcache::BufferError> {
     bcache::init()
@@ -24,5 +41,7 @@ pub fn init_embedded_root() -> Result<(), FsError> {
         .map_err(|error| FsError::Buffer(bcache::BufferError::Block(error)))?;
     init()?;
     let cache = bcache::root_cache()?;
-    FileSystem::load(cache).map(|_| ())
+    let filesystem = FileSystem::load(cache)?;
+    ROOT_INODES.init_once(|| RootInodeCache::new(cache, *filesystem.superblock()));
+    Ok(())
 }

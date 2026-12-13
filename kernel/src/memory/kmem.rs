@@ -15,12 +15,15 @@ pub unsafe fn switch_to_kernel_page_table() {
 }
 
 /// カーネルスタックを用意する
-pub fn setup_kstack(thread: &mut thread::Thread) {
+pub fn setup_kstack(thread: &mut thread::Thread) -> Result<(), &'static str> {
     // カーネルスタックを作成
     let kstack = unsafe {
         let layout = alloc::alloc::Layout::from_size_align(memory::STACK_SIZE, 16).unwrap();
         alloc::alloc::alloc(layout)
     };
+    if kstack.is_null() {
+        return Err("no memory for kernel stack");
+    }
     let kstack_top = kstack as u64 + memory::STACK_SIZE as u64;
 
     // カーネルスタックの先頭に TrapFrame を確保
@@ -32,6 +35,7 @@ pub fn setup_kstack(thread: &mut thread::Thread) {
     thread.kstack = kstack_top;
     thread.context.rsp = kstack_top;
     thread.tf = Some(tf_ptr);
+    Ok(())
 }
 
 /// カーネル空間を map する

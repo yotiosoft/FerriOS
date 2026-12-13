@@ -46,13 +46,10 @@ impl Cpu {
         None
     }
 
-    pub fn current_process(&self) -> Option<thread::uprocess::Process> {
-        let pid = self.current_pid();
-        if let Some(pid) = pid {
-            let process_table = thread::uprocess::PROCESS_TABLE.lock();
-            return process_table[pid];
-        }
-        None
+    pub fn current_process(&self) -> Option<thread::uprocess::ProcessSnapshot> {
+        let pid = self.current_pid()?;
+        let process_table = thread::uprocess::PROCESS_TABLE.lock();
+        process_table.get(pid).map(|process| process.info)
     }
 }
 

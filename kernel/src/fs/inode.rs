@@ -189,11 +189,11 @@ impl<'a, D: BlockDevice, const B: usize, const I: usize> InodeCache<'a, D, B, I>
     }
 
     #[cfg(test)]
-    fn refcnt(&self, inum: u32) -> usize {
+    pub(crate) fn refcnt(&self, inum: u32) -> usize {
         self.metadata
             .lock()
             .iter()
-            .find(|entry| entry.inum == inum)
+            .find(|entry| entry.inum == inum && entry.refcnt > 0)
             .map_or(0, |entry| entry.refcnt)
     }
 }

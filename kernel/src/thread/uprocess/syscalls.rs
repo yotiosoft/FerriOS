@@ -1,229 +1,176 @@
-use crate::memory;
-use crate::cpu;
-use crate::scheduler::yield_from_syscall_context;
-use crate::thread;
-use crate::thread::ThreadState;
-use crate::thread::uprocess::NPROCESS;
-use crate::thread::uprocess::PROCESS_TABLE;
-use crate::thread::uprocess::ProcessState;
-use abi::RetValue;
-use x86_64::structures::paging::PageTable;
-use abi::{ ProcessID, ThreadID };
+use abi::{ProcessID, RetValue};
 
-static INIT_PID: ProcessID = 0;
-static INIT_TID: ThreadID = 0;
+use crate::{
+    cpu, memory,
+    scheduler::{yield_from_context, yield_from_syscall_context},
+    thread::{self, ThreadState},
+};
+
+use super::{NPROCESS, PROCESS_TABLE, ProcessState};
+
+const INIT_PID: ProcessID = 0;
 
 pub fn fork() -> Result<ProcessID, &'static str> {
-    let cpu = crate::cpu::CPU.lock();
-    let current_process = cpu.current_process().expect("process not found");
-
-    // プロセス割り当て
-    let mut child_process = super::alloc_proc()?;
-
-    // frame allocator を取得
-    let mut guard = memory::FRAME_ALLOCATOR.lock();
-    let frame_allocator = guard.as_mut().expect("FRAME_ALLOCATOR not initialized");
-
-    // 現在のプロセスの PML4 page table を取得
-    let mut current_process_pml4 = memory::umem::get_process_page_table(current_process)?;
-
-    // proces state (page table) をコピー
-    let (_, page_table) = memory::umem::copy_uvm(frame_allocator, &mut current_process_pml4)?;
-
-    // ページテーブル設定
-    child_process.page_table = Some(page_table);
-
-    // ppid (parent pid) を設定
-    {
-        child_process.ppid = Some(current_process.pid);
-    }
-
-    // 親プロセスの trapframe とユーザ復帰情報をコピー
-    let (parent_tf, parent_user_rsp): (thread::trapframe::TrapFrame, u64) = {
-        let tid = cpu.current_tid.expect("no current thread");
-        let saved_user_rsp = cpu.saved_user_rsp;
-        drop(cpu);
-        let thread_table = crate::thread::THREAD_TABLE.lock();
+    let (parent_tid, parent_user_rsp) = {
+        let cpu = cpu::CPU.lock();
         (
-            unsafe { *thread_table[tid].tf.expect("no trapframe") },
-            saved_user_rsp,
+            cpu.current_tid().ok_or("no current thread")?,
+            cpu.saved_user_rsp,
         )
     };
-    {
-        let mut table = crate::thread::THREAD_TABLE.lock();
-        let child_tid = child_process.threads[0].expect("no child thread");
-        let child = &mut table[child_tid];
+    let (parent_pid, parent_tf) = {
+        let threads = thread::THREAD_TABLE.lock();
+        let current = &threads[parent_tid];
+        let tf = current.tf.ok_or("no trapframe")?;
+        (current.pid.ok_or("no process")?, unsafe { *tf })
+    };
 
-        unsafe {
-            *child.tf.expect("no trapframe") = parent_tf;
-        }
+    super::start_process(|child| {
+        let (parent, fds) = {
+            let processes = PROCESS_TABLE.lock();
+            let parent = processes.get(parent_pid).ok_or("process not found")?;
+            if parent.info.state != ProcessState::Alive {
+                return Err("parent is exiting");
+            }
+            (parent.info, parent.fds.clone())
+        };
+        child.fds = fds;
+        child.info.ppid = Some(parent_pid);
+        child.info.heap_size = parent.heap_size;
 
+        let parent_pml4 = memory::umem::get_process_page_table(parent)?;
+        let page_table = {
+            let mut allocator = memory::FRAME_ALLOCATOR.lock();
+            let allocator = allocator
+                .as_mut()
+                .ok_or("FRAME_ALLOCATOR not initialized")?;
+            memory::umem::copy_uvm(allocator, parent_pml4)?
+        };
+        child.info.page_table = Some(page_table);
+
+        let mut threads = thread::THREAD_TABLE.lock();
+        let child_tid = child.info.threads[0].expect("no child thread");
+        let child_thread = &mut threads[child_tid];
+        let child_tf = child_thread.tf.expect("no trapframe");
         unsafe {
-            let child_tf = child.tf.expect("no trapframe");
+            *child_tf = parent_tf;
             (*child_tf).rax = 0;
             (*child_tf).rsp = parent_user_rsp;
         }
 
-        // 子は fork から復帰する形で最初にユーザ空間へ入る
-        child.context.rip = super::uthread::fork_return_trampoline as u64;
-        child.context.rsp =
-            child.kstack - core::mem::size_of::<thread::trapframe::TrapFrame>() as u64;
-        child.context.rsp3 = parent_user_rsp;
-        child.context.user_rip = parent_tf.rcx;
-        child.context.user_rdi = parent_tf.rdi;
-        child.context.user_rsi = parent_tf.rsi;
+        // 子は fork の syscall 復帰点から最初にユーザ空間へ入る。
+        child_thread.context.rip = super::uthread::fork_return_trampoline as u64;
+        child_thread.context.rsp =
+            child_thread.kstack - core::mem::size_of::<thread::trapframe::TrapFrame>() as u64;
+        child_thread.context.rsp3 = parent_user_rsp;
+        child_thread.context.user_rip = parent_tf.rcx;
+        child_thread.context.user_rdi = parent_tf.rdi;
+        child_thread.context.user_rsi = parent_tf.rsi;
 
         crate::debug!(
-            "[fork] child pid={}, tid={}, user_rip={:#x}, rsp3={:#x}, rax={:#x}",
-            process.pid,
+            "[fork] child pid={}, tid={}, user_rip={:#x}, rsp3={:#x}",
+            child.info.pid,
             child_tid,
-            child.context.user_rip,
-            child.context.rsp3,
-            unsafe { (*child.tf.expect("no trapframe")).rax },
+            child_thread.context.user_rip,
+            child_thread.context.rsp3,
         );
-    }
-
-    // ヒープサイズは親プロセスと同じ
-    child_process.heap_size = current_process.heap_size;
-
-    // process_table に追加
-    let mut process_table = super::PROCESS_TABLE.lock();
-    process_table[child_process.pid] = Some(child_process);
-
-    // runnable に設定
-    super::mark_threads_as_runnable(child_process)?;
-
-    Ok(child_process.pid)
+        Ok(())
+    })
 }
 
 pub fn getpid() -> Result<ProcessID, &'static str> {
-    let cpu = cpu::CPU.lock();
-    let pid = cpu.current_pid();
-
-    if let Some(pid) = pid {
-        return Ok(pid);
-    }
-    else {
-        return Err("no process")?;
-    }
+    cpu::CPU.lock().current_pid().ok_or("no process")
 }
 
-pub fn exit(ret_value: abi::RetValue) -> Result<(), &'static str> {
-    let pid = cpu::CPU.lock().current_pid().ok_or("no process")?;
+pub fn exit(ret_value: RetValue) -> Result<(), &'static str> {
+    finish_exit(getpid()?, ret_value)?;
+    yield_from_syscall_context();
+    panic!("exited process resumed");
+}
+
+pub(crate) fn exit_from_interrupt() -> ! {
+    finish_exit(getpid().expect("no interrupted process"), abi::RET_ERROR)
+        .expect("cannot exit interrupted process");
+    // Timer entry did not swap GS. The syscall yield would swap it on exit.
+    yield_from_context();
+    panic!("exited process resumed");
+}
+
+pub(super) fn finish_exit(pid: ProcessID, ret_value: RetValue) -> Result<(), &'static str> {
     if pid == INIT_PID {
         return Err("init exiting");
     }
 
-    // ToDo: このプロセスが開いている全てのファイルを close する
+    let (tids, fds) = {
+        let mut processes = PROCESS_TABLE.lock();
+        let process = processes.get_mut(pid).ok_or("no process")?;
+        if process.info.state != ProcessState::Alive {
+            return Err("process is exiting");
+        }
 
-    // ToDo: このプロセスを wait している親プロセスを wakeup させる
-
-    // ToDo: このプロセスの子プロセスを init thread の子プロセスに変更する
-
-    let mut process = {
-        let mut process_table = PROCESS_TABLE.lock();
-        let process = process_table[pid].as_mut().ok_or("no process")?;
-
-        // Process Table 上の実体を ZOMBIE 状態に変更する
-        process.state = super::ProcessState::Zombie;
-
-        // Exit return value のセット
-        process.exit_status = ret_value;
-
-        *process
+        process.info.state = ProcessState::Exiting;
+        process.info.exit_status = ret_value;
+        (
+            process.info.threads,
+            core::mem::replace(&mut process.fds, super::fd::EMPTY_FDS),
+        )
     };
+    drop(fds);
 
-    // プロセスに属するスレッドを ZOMBIE 状態にする
     {
-        let mut thread_table = super::THREAD_TABLE.lock();
-        for tid in process.threads {
-            if let Some(tid) = tid {
-                if let Some(pid) = thread_table[tid].pid {
-                    if pid == process.pid {
-                        thread_table[tid].state = ThreadState::Zombie;
-                    }
-                }
-            }
+        let mut threads = thread::THREAD_TABLE.lock();
+        for tid in tids.into_iter().flatten() {
+            assert_eq!(threads[tid].pid, Some(pid));
+            threads[tid].state = ThreadState::Zombie;
         }
     }
 
-    // スケジューラに移行する
-    // このシステムコールが return することはない（コンパイルを通すため Ok(()) を返してるけど…）
-    yield_from_syscall_context();
-
-    panic!("zonbie exit");
-
+    // Publish the zombie after discarding its descriptors and stopping its threads.
+    let mut processes = PROCESS_TABLE.lock();
+    processes.get_mut(pid).expect("exiting process").info.state = ProcessState::Zombie;
     Ok(())
 }
 
-pub fn wait() -> Result<(ProcessID, abi::RetValue), &'static str> {
-    let process = cpu::CPU.lock().current_process().expect("no pid");
-    let pid = process.pid;
-
+pub fn wait() -> Result<(ProcessID, RetValue), &'static str> {
+    let pid = getpid()?;
     loop {
-        // ZONBIE 状態に子プロセスを探索
-        let (mut zombie_child, havekids) = {
-            let mut process_table = PROCESS_TABLE.lock();
-            let mut zombie_child = None;
-            let mut havekids = false;
-
-            for i in 0..super::NPROCESS-1 {
-                let is_child = process_table[i]
-                    .as_ref()
-                    .is_some_and(|child| child.ppid == Some(pid));
-                if !is_child {
-                    continue;
-                }
-
-                havekids = true;
-                let is_zombie = process_table[i]
-                    .as_ref()
-                    .is_some_and(|child| child.state == ProcessState::Zombie);
-                if is_zombie {
-                    zombie_child = process_table[i].take();
-                    break;
+        let child = {
+            let mut processes = PROCESS_TABLE.lock();
+            let mut have_children = false;
+            let mut zombie = None;
+            for i in 0..NPROCESS {
+                if processes
+                    .get(i)
+                    .is_some_and(|child| child.info.ppid == Some(pid))
+                {
+                    have_children = true;
+                    if let Some(child) = processes.take_zombie(i) {
+                        zombie = Some(child);
+                        break;
+                    }
                 }
             }
-
-            (zombie_child, havekids)
+            if !have_children {
+                return Err("no child process");
+            }
+            if zombie.is_none() && processes.get(pid).ok_or("no process")?.info.killed {
+                return Err("this process has killed");
+            }
+            zombie
         };
 
-        // ZOMBIE 状態の子プロセスがあった場合
-        if let Some(child) = zombie_child.as_mut() {
-            // free process
+        if let Some(child) = child {
+            let status = (child.info.pid, child.info.exit_status);
             super::free_process(child)?;
-
-            return Ok((child.pid, child.exit_status));
+            return Ok(status);
         }
-
-        if !havekids {
-            return Err("no child process");
-        }
-        if process.killed {
-            return Err("this process has killed");
-        }
-
         yield_from_syscall_context();
     }
 }
 
-pub fn kill(pid: abi::ProcessID) -> Result<(), &'static str> {
-    let mut process_table = PROCESS_TABLE.lock();
-
-    for i in 0..super::NPROCESS-1 {
-        let is_target = process_table[i]
-                    .as_ref()
-                    .is_some_and(|proc| proc.pid == pid);
-        if !is_target {
-            continue;
-        }
-
-        let mut proc = process_table[i].take().unwrap();
-        proc.killed = true;
-        process_table[i] = Some(proc);
-
-        return Ok(());
-    }
-
-    return Err("no process");
+pub fn kill(pid: ProcessID) -> Result<(), &'static str> {
+    let mut processes = PROCESS_TABLE.lock();
+    let process = processes.get_mut(pid).ok_or("no process")?;
+    process.info.killed = true;
+    Ok(())
 }

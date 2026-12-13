@@ -46,8 +46,16 @@ entry_point!(test_kernel_main, config = &crate::BOOTLOADER_CONFIG);
 
 /// test のエントリポイント
 #[cfg(test)]
-fn test_kernel_main(_boot_info: &'static mut BootInfo) -> ! {
+fn test_kernel_main(boot_info: &'static mut BootInfo) -> ! {
     init();
+    let physical_memory_offset =
+        x86_64::VirtAddr::new(boot_info.physical_memory_offset.into_option().unwrap());
+    let mut mapper = unsafe { memory::init(physical_memory_offset, &boot_info.memory_regions) };
+    {
+        let mut allocator = memory::FRAME_ALLOCATOR.lock();
+        allocator::init_heap(&mut mapper, allocator.as_mut().unwrap()).unwrap();
+    }
+    fs::init_embedded_root().unwrap();
     test_main();
     exit_qemu(QemuExitCode::Success);
     hlt_loop();

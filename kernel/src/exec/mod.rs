@@ -18,11 +18,11 @@ use x86_64::{
 };
 
 use crate::fs::{
-    FsError, bcache,
+    FsError,
     block::{BLOCK_SIZE, BlockDevice},
-    inode::{InodeCache, LockedInode, NINODE},
+    inode::LockedInode,
     layout::T_FILE,
-    namei, read_superblock,
+    namei, root_inodes,
 };
 use crate::thread::uprocess::{USER_CODE_START, USER_STACK_TOP};
 use crate::{cpu, memory, thread};
@@ -183,10 +183,7 @@ pub struct ExecImage {
 
 /// Resolve `path` through `namei` and construct a complete, uncommitted image.
 pub fn load_exec_image(path: &[u8], argv: &[Vec<u8>]) -> Result<ExecImage, ExecError> {
-    let buffers = bcache::root_cache().map_err(|error| ExecError::Filesystem(error.into()))?;
-    let superblock = read_superblock(buffers)?;
-    let inodes = InodeCache::<_, { bcache::NBUF }, NINODE>::new(buffers, superblock);
-    let inode_ref = namei(&inodes, path)?;
+    let inode_ref = namei(root_inodes()?, path)?;
     let inode = inode_ref.lock()?;
     if inode.type_ != T_FILE {
         return Err(ExecError::NotRegularFile);
@@ -653,12 +650,9 @@ fn commit_exec(image: ExecImage) -> Result<(), ExecError> {
     // Resolve every fallible table lookup before changing either table. The
     // locks are held together only for this short, I/O-free commit section.
     let old_page_table = {
-        let mut processes = thread::uprocess::PROCESS_TABLE.lock();
         let mut threads = thread::THREAD_TABLE.lock();
-        let target = processes
-            .get_mut(pid)
-            .and_then(|entry| entry.as_mut())
-            .zip(threads.get_mut(tid));
+        let mut processes = thread::uprocess::PROCESS_TABLE.lock();
+        let target = processes.get_mut(pid).zip(threads.get_mut(tid));
         let Some((process, current)) = target else {
             drop(threads);
             drop(processes);
@@ -672,9 +666,9 @@ fn commit_exec(image: ExecImage) -> Result<(), ExecError> {
             return Err(ExecError::ProcessState);
         };
 
-        let old = process.page_table;
-        process.page_table = Some(image.page_table);
-        process.heap_size = image.heap_size;
+        let old = process.info.page_table;
+        process.info.page_table = Some(image.page_table);
+        process.info.heap_size = image.heap_size;
         current.context.rsp3 = image.user_sp;
         current.context.user_rip = image.entry;
         current.context.user_rdi = image.argc as u64;

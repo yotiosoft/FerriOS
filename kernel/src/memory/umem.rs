@@ -7,8 +7,13 @@ use x86_64::structures::paging::page_table::FrameError;
 pub unsafe fn switch_to_user_page_table(thread: &thread::Thread) {
     if let Some(pid) = thread.pid {
         let process_table = thread::uprocess::PROCESS_TABLE.lock();
-        let process = &process_table[pid].expect("process_table does not have the process");
-        let page_table = process.page_table.expect("this process does not have a page-table");
+        let process = process_table
+            .get(pid)
+            .expect("process_table does not have the process");
+        let page_table = process
+            .info
+            .page_table
+            .expect("this process does not have a page-table");
 
         unsafe {
             x86_64::registers::control::Cr3::write(page_table, x86_64::registers::control::Cr3Flags::empty());
@@ -46,17 +51,36 @@ pub fn new_uvm(frame_allocator: &mut impl FrameAllocator<Size4KiB>) -> Result<(O
 }
 
 /// 親プロセスのユーザ空間 [0]..[255] を子プロセスにコピー
-pub fn copy_uvm(frame_allocator: &mut impl FrameAllocator<Size4KiB>, parent_pml4: &mut PageTable) -> Result<(OffsetPageTable<'static>, PhysFrame), &'static str> {
+pub fn copy_uvm(
+    frame_allocator: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
+    parent_pml4: &PageTable,
+) -> Result<PhysFrame, &'static str> {
     // physical_memory_offset
-    let physical_memory_offset = PHYSICAL_MEMORY_OFFSET.lock().expect("physical memory offset not initialized");
+    let physical_memory_offset = PHYSICAL_MEMORY_OFFSET
+        .lock()
+        .expect("physical memory offset not initialized");
 
-    // 子の PML4 を作成
-    let (child_offset_table, child_pml4_frame) = new_uvm(frame_allocator)?;
+    let (_, child_pml4_frame) = new_uvm(frame_allocator)?;
 
-    // 子の PML4 への生ポインタを取得
-    let child_pml4_virt = physical_memory_offset + child_pml4_frame.start_address().as_u64();
-    let child_pml4: &mut PageTable = unsafe { &mut *child_pml4_virt.as_mut_ptr() };
+    let child_pml4 = unsafe { va::table_from_frame(child_pml4_frame, physical_memory_offset) };
+    if let Err(error) = copy_user_pages(
+        frame_allocator,
+        parent_pml4,
+        child_pml4,
+        physical_memory_offset,
+    ) {
+        free_uvm(child_pml4_frame, frame_allocator)?;
+        return Err(error);
+    }
+    Ok(child_pml4_frame)
+}
 
+fn copy_user_pages(
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+    parent_pml4: &PageTable,
+    child_pml4: &mut PageTable,
+    physical_memory_offset: x86_64::VirtAddr,
+) -> Result<(), &'static str> {
     // ユーザ空間 PML4 エントリ (index 0..255) を走査
     for pml4_idx in PAGETABLE_USER_SPACE_START..PAGETABLE_USER_SPACE_END { // Iterate 0 to 255 (exclusive of 256)
         if !parent_pml4[pml4_idx].flags().contains(PageTableFlags::PRESENT) {
@@ -150,7 +174,7 @@ pub fn copy_uvm(frame_allocator: &mut impl FrameAllocator<Size4KiB>, parent_pml4
         }
     }
 
-    Ok((child_offset_table, child_pml4_frame))
+    Ok(())
 }
 
 /// alloc uvm
@@ -358,9 +382,12 @@ fn frame_from_entry(entry: &x86_64::structures::paging::page_table::PageTableEnt
 }
 
 /// 対象プロセスのヒープサイズを拡大縮小する
-pub fn grow_process_heap(n: isize, process: &mut thread::uprocess::Process) -> Result<(), &'static str> {
+pub fn grow_process_heap(
+    n: isize,
+    process: &mut thread::uprocess::ProcessSnapshot,
+) -> Result<(), &'static str> {
     let old_size = process.heap_size;
-    
+
     let page_table = get_process_page_table(*process)?;
 
     let mut guard = super::FRAME_ALLOCATOR.lock();
@@ -391,8 +418,10 @@ pub fn grow_process_heap(n: isize, process: &mut thread::uprocess::Process) -> R
 }
 
 /// 対象プロセスの PageTable を取得する
-pub fn get_process_page_table(process: thread::uprocess::Process) -> Result<&'static mut PageTable, &'static str> {
-    let phys_frame = process.page_table.expect("no page table");
+pub fn get_process_page_table(
+    process: thread::uprocess::ProcessSnapshot,
+) -> Result<&'static mut PageTable, &'static str> {
+    let phys_frame = process.page_table.ok_or("no page table")?;
 
     let physical_memory_offset = super::PHYSICAL_MEMORY_OFFSET
         .lock()

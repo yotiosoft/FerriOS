@@ -107,13 +107,12 @@ impl super::Scheduler for RoundRobin {
             return;
         }
         let current_tid = current_tid.unwrap();
-        if table[current_tid].state != ThreadState::Running {
-            panic!("CPU has current_tid but the thread is not Running");
-        }
-
         let (old_context, new_context) = {
-            // Runnable に変更
-            table[current_tid].state = ThreadState::Runnable;
+            match table[current_tid].state {
+                ThreadState::Running => table[current_tid].state = ThreadState::Runnable,
+                ThreadState::Zombie => {}
+                _ => panic!("current thread cannot yield"),
+            }
 
             // スケジューラへコンテキストスイッチ
             let old_context = &mut table[current_tid].context as *mut Context;
